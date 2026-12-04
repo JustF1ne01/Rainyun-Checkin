@@ -1396,27 +1396,38 @@ def click_daily_sign_dialog_action(driver: WebDriver) -> bool:
 
 
 def read_current_points(ctx: RuntimeContext, timeout: int = 15) -> int | None:
-    """读取页面显示的当前剩余积分"""
-    selectors = (XPATH_CONFIG["POINTS_BY_LABEL"], XPATH_CONFIG["POINTS_HEADER"])
+    """读取页面显示的当前剩余积分（移植自青龙脚本 inPagePoints，文本正则匹配，不依赖 DOM 层级）。
 
-    def _find_points_element(driver):
-        for xpath in selectors:
-            for element in driver.find_elements(By.XPATH, xpath):
-                try:
-                    if element.is_displayed():
-                        raw_text = element.get_attribute("textContent") or element.text or ""
-                        digits = re.findall(r"\d+", raw_text)
-                        if digits:
-                            return int("".join(digits))
-                except Exception:
-                    continue
-        return False
-
-    try:
-        return WebDriverWait(ctx.driver, timeout, poll_frequency=0.5).until(_find_points_element)
-    except Exception as e:
-        logger.warning(f"获取积分信息失败: {e}")
-        return None
+    旧版用写死的 XPath（#app/div[1]/div[3]/...），站点前端一改版就失效；
+    且 headless 下 is_displayed() 对弹层会误报 False。改为取 body.innerText 全文正则，
+    与青龙 rainyun_signin.js 的 inPagePoints() 同一套逻辑。
+    """
+    driver = ctx.driver
+    deadline = time.time() + timeout
+    last_err = None
+    while time.time() < deadline:
+        try:
+            body_text = driver.execute_script("return document.body.innerText || '';") or ""
+            # 匹配「积分 ... 数字分」，兼容千分位逗号；如「剩余积分 1,234 分」
+            m = re.search(r"积分[\s\S]{0,20}?([\d,]{2,})\s*分", body_text)
+            if m:
+                return int(m.group(1).replace(",", ""))
+            # 兜底1：部分页面只在标题显示「当前积分 1234」无「分」字
+            m2 = re.search(r"(?:剩余积分|当前积分|积分余额|可用积分)[^\d]{0,10}([\d,]{2,})", body_text)
+            if m2:
+                return int(m2.group(1).replace(",", ""))
+            # 兜底2：「我的积分 234」「积分 1234」这类无单位写法（取积分后 10 字内第一段数字）
+            m3 = re.search(r"积分[^\d]{0,10}([\d,]{2,})", body_text)
+            if m3:
+                return int(m3.group(1).replace(",", ""))
+        except Exception as e:
+            last_err = e
+        time.sleep(0.5)
+    if last_err:
+        logger.warning(f"获取积分信息失败: {last_err}")
+    else:
+        logger.warning("获取积分信息失败：页面未找到积分文本")
+    return None
 
 
 def run():
@@ -1525,7 +1536,12 @@ def run():
         # 1. 先检查“每日签到”模块内部是否已经显示完成状态
         done_pattern = detect_daily_sign_done_pattern(ctx.driver)
         if done_pattern:
-            logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
+            # 跳过时也显示积分（用前面已读到的 start_points），避免"已签到"却看不到余额
+            pts = start_points if start_points is not None else read_current_points(ctx, timeout=5)
+            if pts is not None:
+                logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），当前积分: {pts} | 约为 {pts / POINTS_TO_CNY_RATE:.2f} 元，跳过签到流程")
+            else:
+                logger.info(f"今日已签到（每日签到模块检测到：{done_pattern}），跳过签到流程")
             success = True
             return
 

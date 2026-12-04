@@ -640,9 +640,18 @@ class WeCom:
         return respone["errmsg"]
 
 
+def _clip_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数截断字符串，保证不切断多字节字符（中文等）。"""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def wecom_bot(title: str, content: str) -> None:
     """
-    通过 企业微信机器人 推送消息。
+    通过 企业微信机器人 推送消息（markdown 类型，4096 字节上限，超长自动截断）。
+    企业微信 text 类型仅 2048 字节，markdown 有 4096 字节且支持颜色/加粗，故改用 markdown。
     """
     if not push_config.get("QYWX_KEY"):
         return
@@ -654,7 +663,21 @@ def wecom_bot(title: str, content: str) -> None:
 
     url = f"{origin}/cgi-bin/webhook/send?key={push_config.get('QYWX_KEY')}"
     headers = {"Content-Type": "application/json;charset=utf-8"}
-    data = {"msgtype": "text", "text": {"content": f"{title}\n\n{content}"}}
+
+    # 企业微信 markdown 内容上限 4096 字节（UTF-8），按字节截断，保留开头+结尾
+    MAX_BYTES = 4096
+    full = f"**{title}**\n\n{content}"
+    if len(full.encode("utf-8")) > MAX_BYTES:
+        notice = "\n\n> …日志过长，已省略中间部分…\n\n"
+        title_part = f"**{title}**\n\n"
+        budget = MAX_BYTES - len(title_part.encode("utf-8")) - len(notice.encode("utf-8"))
+        if budget > 200:
+            first = _clip_utf8(content[:len(content)//3], budget // 3)
+            last = _clip_utf8(content[-(len(content)//3):], budget - budget // 3)
+            full = title_part + first + notice + last
+        else:
+            full = _clip_utf8(full, MAX_BYTES - 20) + "\n\n> …已截断"
+    data = {"msgtype": "markdown", "markdown": {"content": full}}
     try:
         response = post_with_retry(
             url=url, data=json.dumps(data), headers=headers, timeout=15
